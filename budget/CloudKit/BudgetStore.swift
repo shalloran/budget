@@ -101,6 +101,9 @@ final class BudgetStore {
     func updateTransaction(_ tx: BudgetTransaction) async {
         do {
             try await service.updateTransaction(tx)
+            if let idx = transactions.firstIndex(where: { $0.id == tx.id }) {
+                transactions[idx] = tx
+            }
             try await refresh()
         } catch {
             errorMessage = error.localizedDescription

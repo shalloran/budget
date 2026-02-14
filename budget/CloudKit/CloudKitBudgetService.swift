@@ -27,6 +27,23 @@ actor CloudKitBudgetService {
         cachedZoneID = id
     }
 
+    /// saves multiple records atomically (required for CKShare + rootRecord)
+    private func saveRecords(_ records: [CKRecord], to database: CKDatabase) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let op = CKModifyRecordsOperation(recordsToSave: records, recordIDsToDelete: nil)
+            op.savePolicy = .changedKeys
+            op.modifyRecordsResultBlock = { result in
+                switch result {
+                case .success:
+                    continuation.resume()
+                case .failure(let error):
+                    continuation.resume(throwing: error)
+                }
+            }
+            database.add(op)
+        }
+    }
+
     // MARK: - Zone & Share Setup
 
     /// checks if iCloud account is available before CloudKit operations
@@ -62,14 +79,14 @@ actor CloudKitBudgetService {
         // create root "Household" record (required for share)
         let rootRecord = CKRecord(recordType: householdRecordType, recordID: CKRecord.ID(recordName: "household", zoneID: ownerZoneID))
         rootRecord["createdAt"] = Date()
-        _ = try await privateDB.save(rootRecord)
 
-        // create share
+        // create share - must be saved in same operation as rootRecord
         let share = CKShare(rootRecord: rootRecord, shareID: CKRecord.ID(recordName: "household-share", zoneID: ownerZoneID))
         share[CKShare.SystemFieldKey.title] = "Household Budget"
         share.publicPermission = .none
 
-        _ = try await privateDB.save(share)
+        // CloudKit requires root record and share to be saved together atomically
+        try await saveRecords([rootRecord, share], to: privateDB)
 
         // seed default categories
         try await seedCategories(in: privateDB)
@@ -105,18 +122,30 @@ actor CloudKitBudgetService {
         }
     }
 
+    /// shared DB does not support zone-wide queries; use direct record fetch per zone (avoids recordName index)
+    private func findSharedHouseholdZoneID() async -> CKRecordZone.ID? {
+        let sharedDB = container.sharedCloudDatabase
+        let zones: [CKRecordZone]
+        do {
+            zones = try await sharedDB.allRecordZones()
+        } catch {
+            return nil
+        }
+        for zone in zones {
+            let id = CKRecord.ID(recordName: "household", zoneID: zone.zoneID)
+            do {
+                _ = try await sharedDB.record(for: id)
+                return zone.zoneID
+            } catch {
+                continue
+            }
+        }
+        return nil
+    }
+
     /// check if we have access (either as owner or participant)
     func hasHouseholdAccess() async -> Bool {
-        // check shared DB first (participant)
-        let sharedDB = container.sharedCloudDatabase
-        let query = CKQuery(recordType: householdRecordType, predicate: NSPredicate(value: true))
-        do {
-            let (_, _) = try await sharedDB.records(matching: query, resultsLimit: 1)
-            return true
-        } catch {
-            // might not be participant; check private (owner)
-        }
-
+        if let _ = await findSharedHouseholdZoneID() { return true }
         let privateDB = container.privateCloudDatabase
         do {
             _ = try await privateDB.record(for: CKRecord.ID(recordName: "household", zoneID: zoneID))
@@ -128,14 +157,10 @@ actor CloudKitBudgetService {
 
     /// returns which database to use (owner = private, participant = shared); caches zone ID
     func resolveDatabase() async throws -> CKDatabase {
-        let sharedDB = container.sharedCloudDatabase
-        let query = CKQuery(recordType: householdRecordType, predicate: NSPredicate(value: true))
-        let (results, _) = try await sharedDB.records(matching: query, resultsLimit: 1)
-        if let (_, result) = results.first, case .success(let record) = result {
-            setCachedZoneID(record.recordID.zoneID)
-            return sharedDB
+        if let sharedZoneID = await findSharedHouseholdZoneID() {
+            setCachedZoneID(sharedZoneID)
+            return container.sharedCloudDatabase
         }
-        // owner: use private
         setCachedZoneID(CKRecordZone.ID(zoneName: zoneName, ownerName: CKCurrentUserDefaultName))
         return container.privateCloudDatabase
     }
@@ -152,6 +177,7 @@ actor CloudKitBudgetService {
         ("Other", "ellipsis.circle")
     ]
 
+    /// seeds default categories; skips on "already exists" (idempotent, no query)
     private func seedCategories(in database: CKDatabase) async throws {
         for (index, item) in defaultCategories.enumerated() {
             let id = CKRecord.ID(recordName: "category-\(item.0)", zoneID: zoneID)
@@ -159,39 +185,59 @@ actor CloudKitBudgetService {
             record["name"] = item.0
             record["iconName"] = item.1
             record["sortOrder"] = index
-            _ = try await database.save(record)
+            do {
+                _ = try await database.save(record)
+            } catch {
+                if (error as? CKError)?.code == .serverRecordChanged { continue }
+                if (error as NSError).localizedDescription.contains("already exists") { continue }
+                throw error
+            }
         }
     }
 
+    /// fetches categories by known record IDs (avoids query / recordName index)
     func fetchCategories() async throws -> [BudgetCategory] {
         let db = try await resolveDatabase()
-        let query = CKQuery(recordType: categoryRecordType, predicate: NSPredicate(value: true))
-        query.sortDescriptors = [NSSortDescriptor(key: "sortOrder", ascending: true)]
-        let (results, _) = try await db.records(matching: query)
-        return results.compactMap { _, result in
+        let ids = defaultCategories.map { CKRecord.ID(recordName: "category-\($0.0)", zoneID: zoneID) }
+        let results = try await db.records(for: ids)
+        return results.compactMap { id, result in
             guard case .success(let record) = result else { return nil }
             return BudgetCategory(from: record)
-        }
+        }.sorted { ($0.sortOrder, $0.name) < ($1.sortOrder, $1.name) }
     }
 
     // MARK: - Transactions
 
+    private static let transactionDesiredKeys: [CKRecord.FieldKey] = ["amount", "categoryName", "vendor", "notes", "date"]
+
+    /// fetches transactions via recordZoneChanges (avoids query / recordName index)
     func fetchTransactions() async throws -> [BudgetTransaction] {
         let db = try await resolveDatabase()
-        let query = CKQuery(recordType: transactionRecordType, predicate: NSPredicate(value: true))
-        query.sortDescriptors = [NSSortDescriptor(key: "date", ascending: false)]
-        let (results, _) = try await db.records(matching: query)
-        return results.compactMap { _, result in
-            guard case .success(let record) = result else { return nil }
-            return BudgetTransaction(from: record)
-        }
+        var transactions: [BudgetTransaction] = []
+        var token: CKServerChangeToken? = nil
+        repeat {
+            let (modResults, _, newToken, moreComing) = try await db.recordZoneChanges(
+                inZoneWith: zoneID, since: token,
+                desiredKeys: Self.transactionDesiredKeys,
+                resultsLimit: 100
+            )
+            for (_, result) in modResults {
+                if case .success(let mod) = result, mod.record.recordType == transactionRecordType {
+                    transactions.append(BudgetTransaction(from: mod.record))
+                }
+            }
+            token = newToken
+            if !moreComing { break }
+        } while true
+        return transactions.sorted { $0.date > $1.date }
     }
 
     func saveTransaction(_ tx: BudgetTransaction) async throws {
         let db = try await resolveDatabase()
         let id = CKRecord.ID(recordName: tx.id, zoneID: zoneID)
         let record = tx.toRecord(recordID: id)
-        _ = try await db.save(record)
+        // .changedKeys required for updates: we create fresh record (no etag), default .ifServerRecordUnchanged would fail
+        _ = try await db.modifyRecords(saving: [record], deleting: [], savePolicy: .changedKeys)
     }
 
     func saveNewTransaction(_ tx: BudgetTransaction) async throws {

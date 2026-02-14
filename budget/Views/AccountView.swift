@@ -7,7 +7,6 @@ import SwiftUI
 
 struct AccountView: View {
     @Environment(BudgetStore.self) private var store
-    @State private var showShareSheet = false
 
     var body: some View {
         NavigationStack {
@@ -33,12 +32,14 @@ struct AccountView: View {
                 .listRowBackground(Color.clear)
 
                 Section("Share") {
-                    Button {
-                        showShareSheet = true
-                    } label: {
+                    if let url = store.shareURL {
+                        ShareLink(item: url, subject: Text("Household Budget Invite"), message: Text("Join our shared budget—paste this link in the app to get started.")) {
+                            Label("Share Invite Link", systemImage: "person.badge.plus")
+                        }
+                    } else {
                         Label("Share Invite Link", systemImage: "person.badge.plus")
+                            .foregroundStyle(.tertiary)
                     }
-                    .disabled(store.shareURL == nil)
                     Text("Invite family members to contribute. They'll need the link to join.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
@@ -47,11 +48,6 @@ struct AccountView: View {
             .appListStyle()
             .appBackground()
             .navigationTitle("Account")
-            .sheet(isPresented: $showShareSheet) {
-                if let url = store.shareURL {
-                    ShareSheet(items: [url])
-                }
-            }
         }
     }
 }

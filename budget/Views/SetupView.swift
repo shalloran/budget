@@ -13,7 +13,6 @@ import AppKit
 struct SetupView: View {
     @Environment(BudgetStore.self) private var store
     @State private var inviteURL = ""
-    @State private var showShareSheet = false
 
     var body: some View {
         NavigationStack {
@@ -30,11 +29,6 @@ struct SetupView: View {
             }
             .appBackground()
             .navigationTitle("Household Budget")
-            .sheet(isPresented: $showShareSheet) {
-                if let url = store.shareURL {
-                    ShareSheet(items: [url])
-                }
-            }
         }
     }
 
@@ -104,11 +98,9 @@ struct SetupView: View {
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.roundedRectangle(radius: 12))
             .disabled(store.state == .loading)
-            if store.shareURL != nil {
-                Button {
-                    showShareSheet = true
-                } label: {
-                    Label("Share Link", systemImage: "square.and.arrow.up")
+            if let url = store.shareURL {
+                ShareLink(item: url, subject: Text("Household Budget Invite"), message: Text("Join our shared budget—paste this link in the app to get started.")) {
+                    Label("Share Invite Link", systemImage: "square.and.arrow.up")
                         .frame(maxWidth: .infinity)
                         .padding()
                 }
@@ -154,32 +146,3 @@ struct SetupView: View {
     }
 }
 
-#if os(iOS) || os(visionOS)
-struct ShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
-}
-#else
-struct ShareSheet: View {
-    let items: [Any]
-
-    var body: some View {
-        VStack(spacing: 20) {
-            Text("Share this link with your family member")
-                .font(.headline)
-            if let url = items.first as? URL {
-                Text(url.absoluteString)
-                    .font(.caption)
-                    .textSelection(.enabled)
-                    .padding()
-            }
-        }
-        .padding()
-    }
-}
-#endif

@@ -134,7 +134,7 @@ struct EditTransactionSheet: View {
                 .fontWeight(.semibold)
                 .foregroundStyle(.secondary)
             DatePicker("Date", selection: $transaction.date, displayedComponents: .date)
-                .datePickerStyle(.graphical)
+                .datePickerStyle(.field)
         }
     }
 
@@ -169,10 +169,10 @@ struct EditTransactionSheet: View {
     }
 
     private func saveAndDismiss() {
-        Task {
+        Task { @MainActor in
             await store.updateTransaction(transaction)
+            dismiss()
         }
-        dismiss()
     }
 
     private func deleteAndDismiss() {
